@@ -29,7 +29,7 @@ namespace Coflnet.Sky.McConnect.Controllers
         public async Task<ConnectionRequest> CreateConnection(string userId, string mcUuid)
         {
             var user = await GetOrCreateUser(userId);
-            return await connectService.AddNewRequest(user, mcUuid);
+            return await connectService.AddNewRequest(db, user, mcUuid);
         }
 
 
@@ -114,15 +114,7 @@ namespace Coflnet.Sky.McConnect.Controllers
                 .OrderByDescending(m => m.LastRequestedAt)
                 .Select(id => id.User).FirstOrDefaultAsync();
         }
-        [HttpPost]
-        [Route("user/{userId}/verify")]
-        public async Task GetUser(string userId, string mcUuid)
-        {
-            var user = await GetOrCreateUser(userId);
-            var req = await connectService.AddNewRequest(user, mcUuid);
-            var con = await db.McIds.Where(i => i.User == user && i.AccountUuid == mcUuid).FirstAsync();
-            await connectService.ValidatedLink(con.Id);
-        }
+
         /// <summary>
         /// Removes the connection between a user and a minecraft account
         /// </summary>
@@ -164,8 +156,8 @@ namespace Coflnet.Sky.McConnect.Controllers
             foreach (var account in user.Accounts)
             {
                 account.User = null;
+                account.Verified = false;
                 account.UpdatedAt = DateTime.UtcNow;
-                db.Update(account);
             }
             db.Users.Remove(user);
             await db.SaveChangesAsync();

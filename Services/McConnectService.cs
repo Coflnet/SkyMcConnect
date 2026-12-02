@@ -128,7 +128,7 @@ namespace Coflnet.Sky.McConnect
             }
         }
 
-        private async Task NewAuction(SaveAuction auction)
+        internal async Task NewAuction(SaveAuction auction)
         {
             if (auction.UId % 1000 == 0)
                 Console.WriteLine("1000 auctions step " + DateTime.UtcNow);
@@ -136,39 +136,23 @@ namespace Coflnet.Sky.McConnect
                 return;
             using var factoryScope = scopeFactory.CreateScope();
             var tracer = factoryScope.ServiceProvider.GetRequiredService<ActivitySource>();
-            using var scope = tracer.StartActivity("AuctionValidation").AddTag("auctionId", auction.Uuid).AddTag("mcId", minecraftUuid.AccountUuid);
-            var uuid = auction.AuctioneerId;
-            await ValidateAmount(auction.StartingBid, uuid, minecraftUuid.Id);
+            using var scope = tracer.StartActivity("AuctionValidation")?.AddTag("auctionId", auction.Uuid).AddTag("mcId", minecraftUuid.AccountUuid);
+            await ValidateAmount(auction.StartingBid, auction.Start, minecraftUuid);
         }
 
-        private async Task ValidateAmount(long amount, string uuid, int linkId)
+        private async Task ValidateAmount(long amount, DateTime observedAt, MinecraftUuid account)
         {
-            Console.Write("validating amount for " + uuid);
-            amount = amount % 1000;
-            if (!IsCorrectAmount(uuid, amount, linkId))
+            var now = DateTime.UtcNow;
+            if (observedAt < account.CreatedAt || observedAt < account.UpdatedAt || observedAt < now.AddMinutes(-15) || observedAt > now)
                 return;
-            Console.WriteLine($"correct amount user {linkId}");
-            await connectSercie.ValidatedLink(linkId);
+            amount %= 1000;
+            if (amount == connectSercie.GetAmount(account.AccountUuid, now, account.Id)
+                || amount == connectSercie.GetAmount(account.AccountUuid, now.AddMinutes(-5), account.Id))
+                await connectSercie.ValidatedLink(account.Id);
         }
 
 
-
-        public async Task ForceVerify(long amount, string uuid, int linkId)
-        {
-            await ValidateAmount(amount, uuid, linkId);
-        }
-
-        private bool IsCorrectAmount(string uuid, long amount, int userId)
-        {
-            var time = DateTime.UtcNow;
-            var secondTime = time.Subtract(TimeSpan.FromMinutes(5));
-            var targetAmount = connectSercie.GetAmount(uuid, time, userId);
-            Console.WriteLine($"Should be {targetAmount} is {amount}");
-            return amount == targetAmount || amount == connectSercie.GetAmount(uuid, secondTime, userId);
-        }
-
-
-        private async Task NewBid(SaveAuction auction)
+        internal async Task NewBid(SaveAuction auction)
         {
             foreach (var bid in auction.Bids)
             {
@@ -177,8 +161,8 @@ namespace Coflnet.Sky.McConnect
                 Console.WriteLine("vaidating a bid " + auction.Uuid);
                 using var factoryScope = scopeFactory.CreateScope();
                 var tracer = factoryScope.ServiceProvider.GetRequiredService<ActivitySource>();
-                using var scope = tracer.StartActivity("BidValidation").AddTag("auctionId", auction.Uuid).AddTag("mcId", minecraftUuid.AccountUuid);
-                await ValidateAmount(bid.Amount, bid.Bidder, minecraftUuid.Id);
+                using var scope = tracer.StartActivity("BidValidation")?.AddTag("auctionId", auction.Uuid).AddTag("mcId", minecraftUuid.AccountUuid);
+                await ValidateAmount(bid.Amount, bid.Timestamp, minecraftUuid);
             }
             if (auction.UId % 500 == 0)
                 Console.WriteLine("500 bids step");

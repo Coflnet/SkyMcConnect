@@ -63,42 +63,30 @@ namespace Coflnet.Sky.McConnect
         /// <summary>
         /// Add a new <see cref="ConnectionRequest"/> to the service and db 
         /// </summary>
+        /// <param name="db">The context tracking the user.</param>
         /// <param name="user">The user to add the id to</param>
         /// <param name="minecraftUuid">The uuid to add</param>
         /// <returns></returns>
-        public async Task<ConnectionRequest> AddNewRequest(Models.User user, string minecraftUuid)
+        public async Task<ConnectionRequest> AddNewRequest(ConnectContext db, Models.User user, string minecraftUuid)
         {
+            if (string.IsNullOrEmpty(minecraftUuid))
+                throw new CoflnetException("uuid_is_null", "minecraftUuid is required");
+
             conAttempts.Inc();
-            var response = new ConnectionRequest();
-            var accountInstance = user?.Accounts?.Where(a => a.AccountUuid == minecraftUuid).FirstOrDefault();
-            // TODO: remove this if when users are allowed to have and can switch between  multiple accounts
-            //if (user?.Accounts?.OrderByDescending(a => a.UpdatedAt).Where(a => a.Verified).FirstOrDefault() == accountInstance)
-            response.IsConnected = accountInstance?.Verified ?? false;
-
-            if (minecraftUuid == null)
-                throw new CoflnetException("uuid_is_null", "minecraftUuid is null");
-
-            using (var scope = scopeFactory.CreateScope())
+            var account = user.Accounts.FirstOrDefault(a => a.AccountUuid == minecraftUuid);
+            if (account == null)
             {
-                var db = scope.ServiceProvider.GetRequiredService<ConnectContext>();
-                if (accountInstance != null)
-                {
-                    accountInstance.LastRequestedAt = DateTime.UtcNow;
-                    db.McIds.Update(accountInstance);
-                    await db.SaveChangesAsync();
-                    ToConnect[minecraftUuid] = accountInstance;
-                    response.Code = GetAmount(minecraftUuid, DateTime.UtcNow, accountInstance.Id);
-                    return response;
-                }
-
-                var newId = new MinecraftUuid() { AccountUuid = minecraftUuid };
-                user.Accounts.Add(newId);
-                db.Update(user);
-                await db.SaveChangesAsync();
-                ToConnect[minecraftUuid] = newId;
-                response.Code = GetAmount(minecraftUuid, DateTime.UtcNow, newId.Id);
-                return response;
+                account = new MinecraftUuid { AccountUuid = minecraftUuid };
+                user.Accounts.Add(account);
             }
+            account.LastRequestedAt = DateTime.UtcNow;
+            await db.SaveChangesAsync();
+            ToConnect[minecraftUuid] = account;
+            return new ConnectionRequest
+            {
+                IsConnected = account.Verified,
+                Code = GetAmount(minecraftUuid, account.LastRequestedAt, account.Id)
+            };
         }
 
         internal async Task<ChallengeReservationStatus> AddChallenge(Challenge challenge)
@@ -107,7 +95,7 @@ namespace Coflnet.Sky.McConnect
             {
                 var db = scope.ServiceProvider.GetRequiredService<ConnectContext>();
                 var reservation = await ReserveChallenge(db, challenge);
-                if (reservation.Status == ChallengeReservationStatus.Conflict)
+                if (reservation.Status == ChallengeReservationStatus.Conflict || reservation.Challenge.CompletedAt != default)
                     return reservation.Status;
                 Challenges[challenge.AuctionUuid] = reservation.Challenge;
                 return reservation.Status;
@@ -156,7 +144,7 @@ namespace Coflnet.Sky.McConnect
                         .Where(id => id.LastRequestedAt > minTime)
                         .ToDictionaryAsync(a => a.AccountUuid));
                     Challenges = new ConcurrentDictionary<string, Challenge>(await db.Challenges
-                        .Where(c => c.CreatedAt > minTime)
+                        .Where(c => c.CreatedAt > minTime && c.CompletedAt == default)
                         .ToDictionaryAsync(c => c.AuctionUuid));
                 }
                 catch (Exception e)
@@ -176,38 +164,40 @@ namespace Coflnet.Sky.McConnect
             return Math.Abs(BitConverter.ToInt32(hash.ComputeHash(bytes))) % 980 + 14;
         }
 
-        public async Task ValidatedLink(int linkId)
+        internal async Task ValidatedLink(int linkId)
         {
             using (var scope = scopeFactory.CreateScope())
             {
                 var db = scope.ServiceProvider.GetRequiredService<ConnectContext>();
 
-                var minecraftUuid = await db.McIds.Where(id => id.Id == linkId).Include(id => id.User).FirstAsync();
-                await ValidatedAccount(db, minecraftUuid);
+                var account = await db.McIds.Include(id => id.User).FirstOrDefaultAsync(id => id.Id == linkId && id.User != null);
+                if (account != null)
+                {
+                    var verified = await MarkVerified(db, account);
+                    if (verified != null)
+                        await ProduceEvent(verified);
+                }
             }
         }
 
-        private async Task ValidatedAccount(ConnectContext db, MinecraftUuid minecraftUuid)
+        private async Task<VerificationEvent> MarkVerified(ConnectContext db, MinecraftUuid account)
         {
-            var existingCount = await db.McIds.Where(id => id.AccountUuid == minecraftUuid.AccountUuid && id.Verified).CountAsync();
-            logger.LogInformation($"{minecraftUuid.AccountUuid} has {existingCount} verified accounts");
-            minecraftUuid.Verified = true;
-            minecraftUuid.UpdatedAt = DateTime.UtcNow;
-            if (minecraftUuid.LastRequestedAt < DateTime.UtcNow.Subtract(TimeSpan.FromDays(1)))
-                minecraftUuid.LastRequestedAt = DateTime.UtcNow;
-            db.McIds.Update(minecraftUuid);
-            await db.SaveChangesAsync();
-
-            var eventTask = ProduceEvent(new VerificationEvent()
+            var existingCount = await db.McIds.CountAsync(id => id.AccountUuid == account.AccountUuid && id.Verified);
+            var now = DateTime.UtcNow;
+            var changed = await db.McIds.Where(id => id.Id == account.Id && id.User == account.User && !id.Verified)
+                .ExecuteUpdateAsync(update => update
+                    .SetProperty(id => id.Verified, true)
+                    .SetProperty(id => id.UpdatedAt, now)
+                    .SetProperty(id => id.LastRequestedAt, id => id.LastRequestedAt < now.AddDays(-1) ? now : id.LastRequestedAt));
+            return changed == 0 ? null : new VerificationEvent
             {
-                MinecraftUuid = minecraftUuid.AccountUuid,
-                UserId = minecraftUuid.User.ExternalId,
+                MinecraftUuid = account.AccountUuid,
+                UserId = account.User.ExternalId,
                 ExistingConCount = existingCount
-            });
-            await eventTask;
+            };
         }
 
-        public async Task ProduceEvent(VerificationEvent transactionEvent)
+        internal virtual async Task ProduceEvent(VerificationEvent transactionEvent)
         {
             try
             {
@@ -231,43 +221,47 @@ namespace Coflnet.Sky.McConnect
         {
             if (!Challenges.TryGetValue(item.Uuid, out Challenge challenge))
                 return;
-            var highestBidder = item.Bids.OrderByDescending(b => b.Amount).First();
-            if (challenge.CreatedAt < highestBidder.Timestamp - TimeSpan.FromMinutes(1))
+            var highestBidder = item.Bids?.OrderByDescending(b => b.Amount).FirstOrDefault();
+            if (highestBidder == null || string.IsNullOrEmpty(highestBidder.Bidder)
+                || highestBidder.Timestamp < challenge.CreatedAt || highestBidder.Timestamp > challenge.CreatedAt.AddMinutes(1))
                 return;
             using var scope = scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ConnectContext>();
-            // challenge completed
-            challenge.BoughtBy = highestBidder.Bidder;
-            challenge.BoughtAt = highestBidder.Timestamp;
-            challenge.CompletedAt = DateTime.UtcNow;
-            db.Challenges.Update(challenge);
-            await db.SaveChangesAsync();
+            // A reservation can be consumed only once, including across replicas and Kafka redelivery.
+            using var transaction = await db.Database.BeginTransactionAsync();
+            var buyer = highestBidder.Bidder;
+            var completed = await db.Challenges.Where(c => c.Id == challenge.Id && c.CompletedAt == default)
+                .ExecuteUpdateAsync(update => update
+                    .SetProperty(c => c.BoughtBy, buyer)
+                    .SetProperty(c => c.BoughtAt, highestBidder.Timestamp)
+                    .SetProperty(c => c.CompletedAt, DateTime.UtcNow));
+            if (completed == 0)
+                return;
             // check if enough challenges completed
             var minTime = DateTime.UtcNow.Subtract(TimeSpan.FromDays(1));
             var challenges = await db.Challenges.Where(c => c.UserId == challenge.UserId && c.CompletedAt > minTime && c.BoughtBy != null).ToListAsync();
-            var matching = challenges.Where(c => c.UserId == challenge.UserId && c.BoughtBy == challenge.BoughtBy).ToList();
-            if ((matching.Count < 3 || matching.Count <= challenges.Count / 2 && matching.Count < 5) && DidNotVerifySelf(challenge))
+            var matching = challenges.Where(c => c.BoughtBy == buyer).ToList();
+            if ((matching.Count < 3 || matching.Count <= challenges.Count / 2 && matching.Count < 5) && buyer != challenge.MinecraftUuid)
             {
-                logger.LogInformation($"Challenge incomplete for {challenge.BoughtBy} ({challenge.UserId}) connected as {challenge.MinecraftUuid} at {challenge.BoughtAt} {matching.Count}/{challenges.Count}");
+                await transaction.CommitAsync();
+                logger.LogInformation($"Challenge incomplete for {buyer} ({challenge.UserId}) connected as {challenge.MinecraftUuid} at {highestBidder.Timestamp} {matching.Count}/{challenges.Count}");
                 return;
             }
-            logger.LogInformation($"Challenge completed for {challenge.BoughtBy} ({challenge.UserId}) connected as {challenge.MinecraftUuid} at {challenge.BoughtAt}");
+            logger.LogInformation($"Challenge completed for {buyer} ({challenge.UserId}) connected as {challenge.MinecraftUuid} at {highestBidder.Timestamp}");
             var user = await db.Users.Where(u => u.ExternalId == challenge.UserId).Include(u => u.Accounts).FirstOrDefaultAsync();
-            var minecraftUuid = user.Accounts.Where(a => a.AccountUuid == challenge.BoughtBy).FirstOrDefault();
+            if (user == null)
+                return;
+            var minecraftUuid = user.Accounts.FirstOrDefault(a => a.AccountUuid == buyer);
             if (minecraftUuid == null)
             {
-                minecraftUuid = new MinecraftUuid() { AccountUuid = challenge.BoughtBy };
+                minecraftUuid = new MinecraftUuid() { AccountUuid = buyer };
                 user.Accounts.Add(minecraftUuid);
-                db.Update(user);
                 await db.SaveChangesAsync();
             }
-            await ValidatedAccount(db, minecraftUuid);
-
-        }
-
-        private static bool DidNotVerifySelf(Challenge challenge)
-        {
-            return challenge.BoughtBy != challenge.MinecraftUuid;
+            var verified = await MarkVerified(db, minecraftUuid);
+            await transaction.CommitAsync();
+            if (verified != null)
+                await ProduceEvent(verified);
         }
     }
 }
