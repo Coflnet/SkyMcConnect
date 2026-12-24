@@ -154,6 +154,8 @@ namespace Coflnet.Sky.McConnect
 
         internal async Task NewBid(SaveAuction auction)
         {
+            if (auction.Bin)
+                return;
             foreach (var bid in auction.Bids)
             {
                 if (!connectSercie.ToConnect.TryGetValue(bid.Bidder, out MinecraftUuid minecraftUuid))

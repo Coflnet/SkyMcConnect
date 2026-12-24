@@ -77,7 +77,7 @@ public class AccountVerificationTests
         using var reservation = await client.PostAsJsonAsync("/Connect/challenge", new { userId = "42", minecraftUuid = McUuid, auctionUuid = auctionId });
         Assert.That(reservation.StatusCode, Is.EqualTo(HttpStatusCode.NoContent));
         var challenge = await db.Challenges.AsNoTracking().SingleAsync();
-        var sale = new SaveAuction { Uuid = auctionId, Bids = [new SaveBids { Bidder = McUuid, Timestamp = challenge.CreatedAt.AddSeconds(-1) }] };
+        var sale = new SaveAuction { Uuid = auctionId, Bin = true, Bids = [new SaveBids { Bidder = McUuid, Timestamp = challenge.CreatedAt.AddSeconds(-1) }] };
         await service.Sold(sale);
         Assert.That(await db.McIds.AnyAsync(a => a.Verified), Is.False);
         sale.Bids[0].Timestamp = challenge.CreatedAt.AddSeconds(1);
@@ -97,10 +97,11 @@ public class AccountVerificationTests
         var worker = new McConnectService(server.Configuration, server.Services.GetRequiredService<IServiceScopeFactory>(),
             service, NullLogger<McConnectService>.Instance);
         var code = service.GetAmount(McUuid, DateTime.UtcNow, account.Id);
-        Task Observe(string player, long amount, DateTime when)
+        Task Observe(string player, long amount, DateTime when, bool bin = false)
         {
             var auction = new SaveAuction
             {
+                Bin = bin,
                 Uuid = Guid.NewGuid().ToString("N"), AuctioneerId = player, StartingBid = amount, Start = when,
                 Bids = [new SaveBids { Bidder = player, Amount = amount, Timestamp = when }]
             };
@@ -110,6 +111,8 @@ public class AccountVerificationTests
         await Observe(McUuid, code, account.CreatedAt.AddSeconds(-1));
         await Observe(McUuid, 1000, DateTime.UtcNow);
         await Observe("another-player", code, DateTime.UtcNow);
+        if (useBid)
+            await Observe(McUuid, code, DateTime.UtcNow, bin: true);
         Assert.That(await db.McIds.AnyAsync(a => a.Verified), Is.False);
         await Observe(McUuid, code, DateTime.UtcNow);
         Assert.That(await db.McIds.AnyAsync(a => a.Verified), Is.True);
